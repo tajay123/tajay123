@@ -20,7 +20,7 @@
 //|  Educational tool. Test on a demo account first.                 |
 //+------------------------------------------------------------------+
 #property copyright "SMC Combined"
-#property version   "3.03"
+#property version   "3.04"
 #property description "BOS/CHOCH order blocks, trend line break/retest and HTF FVG > Sweep > iFVG > CISD in one EA."
 #property description "Three magic numbers, shared risk guards, full on-chart visuals."
 
@@ -470,12 +470,12 @@ void RemoveOrderTicket(ulong tk)
    OrderSend(req, res);
   }
 
-void RemovePending(long magic)
+void RemovePending(long magic, ulong except = 0)
   {
    for(int i = OrdersTotal() - 1; i >= 0; i--)
      {
       ulong tk = OrderGetTicket(i);
-      if(tk == 0)
+      if(tk == 0 || tk == except)
          continue;
       if(OrderGetString(ORDER_SYMBOL) != _Symbol)
          continue;
@@ -610,6 +610,20 @@ double LineValue4(datetime t1, double p1, datetime t2, double p2, datetime t)
    if(t2 == t1)
       return p2;
    return p1 + (p2 - p1) * (double)(t - t1) / (double)(t2 - t1);
+  }
+
+void MgmtForget(ulong tk)
+  {
+   int n = ArraySize(gMgmtDone);
+   for(int i = 0; i < n; i++)
+     {
+      if(gMgmtDone[i] == tk)
+        {
+         gMgmtDone[i] = gMgmtDone[n - 1];
+         ArrayResize(gMgmtDone, n - 1);
+         return;
+        }
+     }
   }
 
 //+------------------------------------------------------------------+
@@ -1784,7 +1798,11 @@ void SyncTrades()
       if(PositionSelectByTicket(g_tv[k].ticket))
          continue;
       if(ResolveClose(k))
+        {
          changed = true;
+         GlobalVariableDel(GVKey("osl_" + (string)g_tv[k].ticket));
+         MgmtForget(g_tv[k].ticket);
+        }
      }
 
    static double lastBalance = 0.0;
@@ -2492,11 +2510,17 @@ void TryAdd()
    if(gDir < 0 && sl < ask + minD)
       return;
 
-   double lots = InpAddLots > 0 ? NormLots(InpAddLots) : NormLots(InpTLLots);
    double price = gDir > 0 ? ask : bid;
+   double dist  = MathAbs(price - sl);
+   double lots;
+   if(InpAddLots > 0)
+      lots = NormLots(InpAddLots);
+   else if(InpTLLots > 0)
+      lots = NormLots(InpTLLots);
+   else
+      lots = LotsForRisk(AccountInfoDouble(ACCOUNT_BALANCE) * InpTLRiskPercent / 100.0, dist);
    if(InpMaxTotalRiskPct > 0)
      {
-      double dist = MathAbs(price - sl);
       double allowed = AccountInfoDouble(ACCOUNT_BALANCE) * InpMaxTotalRiskPct / 100.0 - OpenRiskMoney();
       double capLots = LotsForRisk(allowed, dist);
       if(capLots <= 0)
@@ -3319,7 +3343,6 @@ bool ExecutePendingOB(int dir, const SMC_OB &z)
       return false;
      }
 
-   RemovePending(InpMagic);
    g_trade.SetExpertMagicNumber((ulong)InpMagic);
    bool ok = (dir > 0) ? g_trade.BuyLimit(lots, entry, _Symbol, sl, tp, "SMC OB buy limit")
                        : g_trade.SellLimit(lots, entry, _Symbol, sl, tp, "SMC OB sell limit");
@@ -3328,6 +3351,7 @@ bool ExecutePendingOB(int dir, const SMC_OB &z)
       Print("SMC: pending order failed. Retcode ", g_trade.ResultRetcode(), " ", g_trade.ResultRetcodeDescription());
       return false;
      }
+   RemovePending(InpMagic, g_trade.ResultOrder());
    return true;
   }
 
@@ -3420,20 +3444,24 @@ void MgmtMarkDone(ulong tk)
    gMgmtDone[n] = tk;
   }
 
-void MgmtModifySL(ulong tk, double newSL, double tp, bool isBuy)
+bool MgmtModifySL(ulong tk, double newSL, double tp, bool isBuy)
   {
    double px   = isBuy ? SymbolInfoDouble(_Symbol, SYMBOL_BID) : SymbolInfoDouble(_Symbol, SYMBOL_ASK);
    double minD = MinStopDist();
    double frz  = (double)SymbolInfoInteger(_Symbol, SYMBOL_TRADE_FREEZE_LEVEL) * _Point;
    newSL = NormalizeDouble(newSL, _Digits);
    if(isBuy && newSL > px - minD)
-      return;
+      return false;
    if(!isBuy && newSL < px + minD)
-      return;
+      return false;
    if(frz > 0 && MathAbs(newSL - px) < frz)
-      return;
+      return false;
    if(!g_trade.PositionModify(tk, newSL, tp))
+     {
       Print("SMC: modify failed, retcode ", g_trade.ResultRetcode());
+      return false;
+     }
+   return true;
   }
 
 void ManageOBSCI()
@@ -3470,26 +3498,27 @@ void ManageOBSCI()
          double vol  = PositionGetDouble(POSITION_VOLUME);
          double step = VolStep();
          double cv   = MathFloor(vol * InpMgmtPartialPct / 100.0 / step + 1e-9) * step;
-         MgmtMarkDone(tk);
-         if(cv >= VolMin() && vol - cv >= VolMin())
-            g_trade.PositionClosePartial(tk, NormalizeDouble(cv, 8));
+         if(cv < VolMin() || vol - cv < VolMin())
+            MgmtMarkDone(tk);
+         else if(g_trade.PositionClosePartial(tk, NormalizeDouble(cv, 8)))
+            MgmtMarkDone(tk);
         }
 
       if(InpMgmtBeAtR > 0.0 && R >= InpMgmtBeAtR)
         {
-         if(isBuy && op > sl)
-            MgmtModifySL(tk, op, tp, true);
-         if(!isBuy && op < sl)
-            MgmtModifySL(tk, op, tp, false);
+         if(isBuy && op > sl && MgmtModifySL(tk, op, tp, true))
+            sl = op;
+         if(!isBuy && op < sl && MgmtModifySL(tk, op, tp, false))
+            sl = op;
         }
 
       if(InpMgmtTrail && R >= InpMgmtTrailStartR && g_atr > 0.0)
         {
          double cand = isBuy ? px - InpMgmtTrailATR * g_atr : px + InpMgmtTrailATR * g_atr;
-         if(isBuy && cand > sl)
-            MgmtModifySL(tk, cand, tp, true);
-         if(!isBuy && cand < sl)
-            MgmtModifySL(tk, cand, tp, false);
+         if(isBuy && cand > sl && MgmtModifySL(tk, cand, tp, true))
+            sl = cand;
+         if(!isBuy && cand < sl && MgmtModifySL(tk, cand, tp, false))
+            sl = cand;
         }
      }
   }
