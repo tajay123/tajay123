@@ -20,7 +20,7 @@
 //|  Educational tool. Test on a demo account first.                 |
 //+------------------------------------------------------------------+
 #property copyright "SMC Combined"
-#property version   "3.04"
+#property version   "3.05"
 #property description "BOS/CHOCH order blocks, trend line break/retest and HTF FVG > Sweep > iFVG > CISD in one EA."
 #property description "Three magic numbers, shared risk guards, full on-chart visuals."
 
@@ -388,6 +388,8 @@ datetime gDayStart = 0;
 double   gDayBal = 0;
 bool     gDayHalt = false;
 double   gPeakEq = 0;
+double   gStartBal = 0;
+datetime gEaStart = 0;
 bool     gHalted = false;
 string   gStatus = "Starting";
 
@@ -467,7 +469,8 @@ void RemoveOrderTicket(ulong tk)
    ZeroMemory(res);
    req.action = TRADE_ACTION_REMOVE;
    req.order  = tk;
-   OrderSend(req, res);
+   if(!OrderSend(req, res))
+      Print("SMC: order remove failed, retcode ", res.retcode);
   }
 
 void RemovePending(long magic, ulong except = 0)
@@ -2944,11 +2947,16 @@ double OurOpenPnl()
    return sum;
   }
 
+double OurEquity()
+  {
+   return gStartBal + OurClosedPnl(gEaStart) + OurOpenPnl();
+  }
+
 void RiskGuards()
   {
    MqlDateTime dt;
    TimeToStruct(TimeCurrent(), dt);
-   double eq = AccountInfoDouble(ACCOUNT_EQUITY);
+   double ourEq = OurEquity();
    if(dt.day_of_year != gDay)
      {
       gDay      = dt.day_of_year;
@@ -2967,12 +2975,12 @@ void RiskGuards()
          Print("SMC: daily loss limit hit");
         }
      }
-   if(eq > gPeakEq)
+   if(ourEq > gPeakEq)
      {
-      gPeakEq = eq;
+      gPeakEq = ourEq;
       GlobalVariableSet(PeakKey(), gPeakEq);
      }
-   if(InpMaxDDPct > 0 && !gHalted && gPeakEq > 0 && (gPeakEq - eq) / gPeakEq * 100.0 >= InpMaxDDPct)
+   if(InpMaxDDPct > 0 && !gHalted && gPeakEq > 0 && (gPeakEq - ourEq) / gPeakEq * 100.0 >= InpMaxDDPct)
      {
       gHalted = true;
       GlobalVariableSet(HaltKey(), 1);
@@ -3344,8 +3352,8 @@ bool ExecutePendingOB(int dir, const SMC_OB &z)
      }
 
    g_trade.SetExpertMagicNumber((ulong)InpMagic);
-   bool ok = (dir > 0) ? g_trade.BuyLimit(lots, entry, _Symbol, sl, tp, "SMC OB buy limit")
-                       : g_trade.SellLimit(lots, entry, _Symbol, sl, tp, "SMC OB sell limit");
+   bool ok = (dir > 0) ? g_trade.BuyLimit(lots, entry, _Symbol, sl, tp, ORDER_TIME_GTC, 0, "SMC OB buy limit")
+                       : g_trade.SellLimit(lots, entry, _Symbol, sl, tp, ORDER_TIME_GTC, 0, "SMC OB sell limit");
    if(!ok)
      {
       Print("SMC: pending order failed. Retcode ", g_trade.ResultRetcode(), " ", g_trade.ResultRetcodeDescription());
@@ -3576,7 +3584,19 @@ int OnInit()
       GlobalVariableDel(PeakKey());
      }
    gHalted = GlobalVariableCheck(HaltKey());
-   gPeakEq = GlobalVariableCheck(PeakKey()) ? GlobalVariableGet(PeakKey()) : AccountInfoDouble(ACCOUNT_EQUITY);
+   if(GlobalVariableCheck(GVKey("eqstart")) && GlobalVariableCheck(GVKey("eqbal")))
+     {
+      gEaStart  = (datetime)GlobalVariableGet(GVKey("eqstart"));
+      gStartBal = GlobalVariableGet(GVKey("eqbal"));
+     }
+   else
+     {
+      gEaStart  = TimeCurrent();
+      gStartBal = AccountInfoDouble(ACCOUNT_BALANCE);
+      GlobalVariableSet(GVKey("eqstart"), (double)gEaStart);
+      GlobalVariableSet(GVKey("eqbal"), gStartBal);
+     }
+   gPeakEq = GlobalVariableCheck(PeakKey()) ? GlobalVariableGet(PeakKey()) : OurEquity();
    RestoreState();
 
    if(InpApplyTheme && CanDraw())
