@@ -20,7 +20,7 @@
 //|  Educational tool. Test on a demo account first.                 |
 //+------------------------------------------------------------------+
 #property copyright "SMC Combined"
-#property version   "3.02"
+#property version   "3.03"
 #property description "BOS/CHOCH order blocks, trend line break/retest and HTF FVG > Sweep > iFVG > CISD in one EA."
 #property description "Three magic numbers, shared risk guards, full on-chart visuals."
 
@@ -52,10 +52,11 @@ input double InpFixedLot      = 0.0;       // Fixed lot (0 = use risk %)
 input double InpRR            = 2.0;       // OB Reward : Risk
 input double InpSLBufferATR   = 0.25;      // SL buffer beyond zone (x ATR)
 input double InpMaxSLATR      = 3.0;       // OB: skip if SL distance > x ATR
-input int    InpMaxSpread     = 0;         // Max spread in points, all strategies (0 = off)
+input int    InpMaxSpread     = 50;        // Max spread in points, all strategies (0 = off)
 input int    InpMaxTradesDay  = 3;         // Max OB+SCI entries per day (0 = off)
 input bool   InpOnePosition   = true;      // Only one position at a time (all strategies)
 input int    InpSlippage      = 30;        // Max slippage (points)
+input int    InpOBOrderBars   = 5;         // Cancel OB pending order after N bars (0 = no expiry)
 input long   InpMagic         = 5202601;   // Order block magic number
 
 input group "=== Session filter (server time) ==="
@@ -101,7 +102,14 @@ input bool   InpSciNeedBias   = false;     // Only trade with SMC structure bias
 input ENUM_SCI_TP InpSciTpMode = SCI_TP_LIQUIDITY; // TP mode
 input double InpSciMinRR      = 1.5;       // Min RR for liquidity TP
 input int    InpSciTpBack     = 100;       // Bars back for liquidity target
-input double InpSciBeAtR      = 0.0;       // Move SL to BE at N x R (0 = off)
+input group "=== OB/SCI management ==="
+input double InpMgmtBeAtR       = 1.0;    // Move SL to BE at N x R (0 = off)
+input bool   InpMgmtPartial     = true;   // Partial take profit
+input double InpMgmtPartialAtR  = 1.5;    // Take partial at this R
+input double InpMgmtPartialPct  = 50.0;   // % of each position to close
+input bool   InpMgmtTrail       = true;   // Trail SL with ATR
+input double InpMgmtTrailStartR = 2.0;    // Start trailing after this many R
+input double InpMgmtTrailATR    = 1.5;    // ATR trail distance
 
 input group "=== Visuals ==="
 input bool   InpShowStructure = true;      // Show BOS / CHOCH
@@ -174,11 +182,11 @@ input double InpTLLots            = 0.10;   // First entry lot
 input double InpTLRiskPercent     = 0.0;    // >0 = risk % of balance for first entry
 input double InpTLSLBufferATR     = 0.30;   // SL beyond line/rejection extreme (x ATR)
 input double InpTLRR              = 0.0;    // Take profit in R (0 = none)
-input int    InpMaxPositions      = 3;      // Max positions per trade (1 = no scaling)
+input int    InpMaxPositions      = 1;      // Max positions per trade (1 = no scaling)
 input double InpAddStepR          = 1.0;    // Add when price is this many R past last entry
 input double InpAddLots           = 0.30;   // Add lot (0 = same as first)
 input double InpMaxTotalRiskPct   = 2.0;    // Cap on total open risk % of balance (0 = off)
-input bool   InpMoveSLtoBE        = true;   // On add, move all SL to first entry
+input bool   InpMoveSLtoBE        = false;  // On add, move all SL to first entry
 
 input group "=== TL 6. Exits ==="
 input bool   InpExitOnReclaim   = true;   // Close all if price closes back through line
@@ -197,7 +205,7 @@ input double InpDailyLossPct    = 3.0;    // Stop trading for the day at -X% (0 
 input bool   InpCloseOnDailyLoss= true;   // Also close open trades at that point
 input double InpMaxDDPct        = 15.0;   // Halt EA at X% equity drawdown from peak (0 = off)
 input bool   InpResetHalt       = false;  // Set true once to clear a drawdown halt
-input bool   InpUseNews         = false;  // Block entries around high-impact news (live only)
+input bool   InpUseNews         = true;   // Block entries around high-impact news (live only)
 input string InpNewsCurrencies  = "USD";  // Currencies, comma separated
 input int    InpNewsBeforeMin   = 30;     // Minutes before event
 input int    InpNewsAfterMin    = 30;     // Minutes after event
@@ -333,6 +341,7 @@ SMC_FVG    g_fvg[];    int g_fvgCnt = 0;
 SMC_EQ     g_eq[];     int g_eqCnt  = 0;
 SMC_Sweep  g_sw[];     int g_swCnt  = 0;
 TradeViz   g_tv[];     int g_tvCnt  = 0;
+ulong      gMgmtDone[];   // OB/SCI position tickets already partially closed
 
 TLine      g_tlUp;
 TLine      g_tlDn;
@@ -434,15 +443,77 @@ int CountByMagic(long magic)
    return cnt;
   }
 
-// true if ANOTHER strategy's open trade forbids a new entry.
+int PendingByMagic(long magic)
+  {
+   int cnt = 0;
+   for(int i = OrdersTotal() - 1; i >= 0; i--)
+     {
+      ulong tk = OrderGetTicket(i);
+      if(tk == 0)
+         continue;
+      if(OrderGetString(ORDER_SYMBOL) != _Symbol)
+         continue;
+      if(OrderGetInteger(ORDER_MAGIC) == magic)
+         cnt++;
+     }
+   return cnt;
+  }
+
+void RemoveOrderTicket(ulong tk)
+  {
+   MqlTradeRequest req;
+   MqlTradeResult  res;
+   ZeroMemory(req);
+   ZeroMemory(res);
+   req.action = TRADE_ACTION_REMOVE;
+   req.order  = tk;
+   OrderSend(req, res);
+  }
+
+void RemovePending(long magic)
+  {
+   for(int i = OrdersTotal() - 1; i >= 0; i--)
+     {
+      ulong tk = OrderGetTicket(i);
+      if(tk == 0)
+         continue;
+      if(OrderGetString(ORDER_SYMBOL) != _Symbol)
+         continue;
+      if(OrderGetInteger(ORDER_MAGIC) == magic)
+         RemoveOrderTicket(tk);
+     }
+  }
+
+// cancel our pending orders once they are too old
+void ManagePending()
+  {
+   if(InpOBOrderBars <= 0)
+      return;
+   datetime now = TimeCurrent();
+   for(int i = OrdersTotal() - 1; i >= 0; i--)
+     {
+      ulong tk = OrderGetTicket(i);
+      if(tk == 0)
+         continue;
+      if(OrderGetString(ORDER_SYMBOL) != _Symbol)
+         continue;
+      if(!IsOurMagic(OrderGetInteger(ORDER_MAGIC)))
+         continue;
+      datetime setup = (datetime)OrderGetInteger(ORDER_TIME_SETUP);
+      if(now - setup > (datetime)(InpOBOrderBars * PeriodSeconds()))
+         RemoveOrderTicket(tk);
+     }
+  }
+
+// true if ANOTHER strategy's open trade or pending order forbids a new entry.
 // Always enforced on netting accounts, where they would merge into one position.
 bool OtherEngineBlocks(long myMagic)
   {
    if(!InpOnePosition && !IsNetting())
       return false;
-   if(myMagic != InpMagic    && CountByMagic(InpMagic)    > 0) return true;
-   if(myMagic != InpTLMagic  && CountByMagic(InpTLMagic)  > 0) return true;
-   if(myMagic != InpSciMagic && CountByMagic(InpSciMagic) > 0) return true;
+   if(myMagic != InpMagic    && (CountByMagic(InpMagic)    > 0 || PendingByMagic(InpMagic)    > 0)) return true;
+   if(myMagic != InpTLMagic  && (CountByMagic(InpTLMagic)  > 0 || PendingByMagic(InpTLMagic)  > 0)) return true;
+   if(myMagic != InpSciMagic && (CountByMagic(InpSciMagic) > 0 || PendingByMagic(InpSciMagic) > 0)) return true;
    return false;
   }
 
@@ -460,6 +531,9 @@ void CloseEverything(const string why)
       if(!g_trade.PositionClose(tk))
          Print("SMC: close failed (", why, ") retcode ", g_trade.ResultRetcode());
      }
+   RemovePending(InpMagic);
+   RemovePending(InpTLMagic);
+   RemovePending(InpSciMagic);
    gPend.on = false;
    gStatus = "Closed all: " + why;
   }
@@ -3194,12 +3268,67 @@ bool ExecuteTrade(int dir, double sl, double tp, const string cmt,
    return true;
   }
 
-//--- OB entry
-void OpenTrade(int dir, const SMC_OB &z)
+//--- OB entry: pending limit order at the zone, no market chasing
+bool ExecutePendingOB(int dir, const SMC_OB &z)
   {
+   double ask = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
+   double bid = SymbolInfoDouble(_Symbol, SYMBOL_BID);
+   double entry = (z.top + z.bot) / 2.0;
    double buf = g_atr * InpSLBufferATR;
    double sl  = (dir > 0) ? (z.bot - buf) : (z.top + buf);
-   ExecuteTrade(dir, sl, 0.0, (dir > 0) ? "SMC OB buy" : "SMC OB sell", InpMagic, InpRR, InpMaxSLATR);
+   double mkt = (dir > 0) ? ask : bid;
+
+   if(dir > 0 && entry >= ask)
+     {
+      Print("SMC: skipped OB order, price already beyond the zone");
+      return false;
+     }
+   if(dir < 0 && entry <= bid)
+     {
+      Print("SMC: skipped OB order, price already beyond the zone");
+      return false;
+     }
+
+   double risk = MathAbs(entry - sl);
+   double stopsLvl = (double)SymbolInfoInteger(_Symbol, SYMBOL_TRADE_STOPS_LEVEL) * _Point;
+   if(risk <= 0.0 || risk > g_atr * InpMaxSLATR)
+     {
+      Print("SMC: skipped OB order, stop distance outside allowed range");
+      return false;
+     }
+   if(risk <= stopsLvl || MathAbs(entry - mkt) < stopsLvl)
+     {
+      Print("SMC: skipped OB order, stop distance below broker minimum");
+      return false;
+     }
+
+   double tp = (dir > 0) ? entry + risk * InpRR : entry - risk * InpRR;
+   if(dir > 0 && tp <= entry) return false;
+   if(dir < 0 && tp >= entry) return false;
+   if(MathAbs(tp - entry) <= stopsLvl) return false;
+
+   entry = NormalizeDouble(entry, _Digits);
+   sl    = NormalizeDouble(sl, _Digits);
+   tp    = NormalizeDouble(tp, _Digits);
+
+   double lots = CalcLots(risk);
+   if(lots <= 0.0) return false;
+   if(!MarginOK(dir, lots, entry))
+     {
+      Print("SMC: skipped OB order, not enough free margin");
+      return false;
+     }
+
+   RemovePending(InpMagic);
+   g_trade.SetExpertMagicNumber((ulong)InpMagic);
+   bool ok = (dir > 0) ? g_trade.BuyLimit(lots, entry, _Symbol, sl, tp, "SMC OB buy limit")
+                       : g_trade.SellLimit(lots, entry, _Symbol, sl, tp, "SMC OB sell limit");
+   if(!ok)
+     {
+      Print("SMC: pending order failed. Retcode ", g_trade.ResultRetcode(), " ", g_trade.ResultRetcodeDescription());
+      return false;
+     }
+   return true;
   }
 
 void EvaluateSignal()
@@ -3213,7 +3342,7 @@ void EvaluateSignal()
      {
       string nm = PFX_T + "SIG_" + IntegerToString((long)g_sigTime);
       ObjText(nm, g_sigTime, g_sigPrice,
-              (g_sigDir > 0) ? "BUY SETUP" : "SELL SETUP",
+              (g_sigDir > 0) ? "BUY LIMIT" : "SELL LIMIT",
               (g_sigDir > 0) ? InpColWin : InpColLoss, InpFontSize,
               (g_sigDir > 0) ? ANCHOR_UPPER : ANCHOR_LOWER);
      }
@@ -3232,7 +3361,7 @@ void EvaluateSignal()
      }
 
    SMC_OB z = g_ob[g_sigOB];
-   OpenTrade(g_sigDir, z);
+   ExecutePendingOB(g_sigDir, z);
   }
 
 //--- SCI entry. sdir: +1 = sell setup, -1 = buy setup
@@ -3271,49 +3400,96 @@ void EvaluateSci()
    EvaluateSciDir(-1, g_sciBuy,  g_sciLastBuy);
   }
 
-//--- optional break-even for SCI positions
-void ManageBE()
+//--- OB/SCI position management: partial, breakeven, ATR trail
+bool MgmtIsDone(ulong tk)
   {
-   if(InpSciBeAtR <= 0.0)
+   int n = ArraySize(gMgmtDone);
+   for(int i = 0; i < n; i++)
+      if(gMgmtDone[i] == tk)
+         return true;
+   return false;
+  }
+
+void MgmtMarkDone(ulong tk)
+  {
+   int n = ArraySize(gMgmtDone);
+   for(int i = 0; i < n; i++)
+      if(gMgmtDone[i] == tk)
+         return;
+   ArrayResize(gMgmtDone, n + 1);
+   gMgmtDone[n] = tk;
+  }
+
+void MgmtModifySL(ulong tk, double newSL, double tp, bool isBuy)
+  {
+   double px   = isBuy ? SymbolInfoDouble(_Symbol, SYMBOL_BID) : SymbolInfoDouble(_Symbol, SYMBOL_ASK);
+   double minD = MinStopDist();
+   double frz  = (double)SymbolInfoInteger(_Symbol, SYMBOL_TRADE_FREEZE_LEVEL) * _Point;
+   newSL = NormalizeDouble(newSL, _Digits);
+   if(isBuy && newSL > px - minD)
       return;
+   if(!isBuy && newSL < px + minD)
+      return;
+   if(frz > 0 && MathAbs(newSL - px) < frz)
+      return;
+   if(!g_trade.PositionModify(tk, newSL, tp))
+      Print("SMC: modify failed, retcode ", g_trade.ResultRetcode());
+  }
+
+void ManageOBSCI()
+  {
    for(int i = PositionsTotal() - 1; i >= 0; i--)
      {
       ulong tk = PositionGetTicket(i);
       if(tk == 0)
          continue;
-      if(PositionGetString(POSITION_SYMBOL) != _Symbol || PositionGetInteger(POSITION_MAGIC) != InpSciMagic)
+      if(PositionGetString(POSITION_SYMBOL) != _Symbol)
          continue;
-      long   type = PositionGetInteger(POSITION_TYPE);
-      double op   = PositionGetDouble(POSITION_PRICE_OPEN);
-      double sl   = PositionGetDouble(POSITION_SL);
-      double tp   = PositionGetDouble(POSITION_TP);
-      if(sl == 0.0)
+      long mg = PositionGetInteger(POSITION_MAGIC);
+      if(mg != InpMagic && mg != InpSciMagic)
          continue;
-      double frz = (double)SymbolInfoInteger(_Symbol, SYMBOL_TRADE_FREEZE_LEVEL) * _Point;
-      double px  = (type == POSITION_TYPE_BUY) ? SymbolInfoDouble(_Symbol, SYMBOL_BID)
-                                               : SymbolInfoDouble(_Symbol, SYMBOL_ASK);
-      if(frz > 0 && MathAbs(op - px) < frz)
+      bool isBuy = (PositionGetInteger(POSITION_TYPE) == POSITION_TYPE_BUY);
+      double op  = PositionGetDouble(POSITION_PRICE_OPEN);
+      double sl  = PositionGetDouble(POSITION_SL);
+      double tp  = PositionGetDouble(POSITION_TP);
+      if(sl <= 0.0)
          continue;
-      double risk = MathAbs(op - sl);
-      if(type == POSITION_TYPE_BUY)
+
+      string key = GVKey("osl_" + (string)tk);
+      if(!GlobalVariableCheck(key))
+         GlobalVariableSet(key, sl);
+      double risk = MathAbs(op - GlobalVariableGet(key));
+      if(risk <= 0.0)
+         continue;
+
+      double px = isBuy ? SymbolInfoDouble(_Symbol, SYMBOL_BID) : SymbolInfoDouble(_Symbol, SYMBOL_ASK);
+      double R  = (isBuy ? (px - op) : (op - px)) / risk;
+
+      if(InpMgmtPartial && !MgmtIsDone(tk) && R >= InpMgmtPartialAtR)
         {
-         if(sl >= op)
-            continue;
-         if(SymbolInfoDouble(_Symbol, SYMBOL_BID) - op >= risk * InpSciBeAtR)
-           {
-            if(!g_trade.PositionModify(tk, NormalizeDouble(op, _Digits), tp))
-               Print("SMC: BE modify failed, retcode ", g_trade.ResultRetcode());
-           }
+         double vol  = PositionGetDouble(POSITION_VOLUME);
+         double step = VolStep();
+         double cv   = MathFloor(vol * InpMgmtPartialPct / 100.0 / step + 1e-9) * step;
+         MgmtMarkDone(tk);
+         if(cv >= VolMin() && vol - cv >= VolMin())
+            g_trade.PositionClosePartial(tk, NormalizeDouble(cv, 8));
         }
-      else
+
+      if(InpMgmtBeAtR > 0.0 && R >= InpMgmtBeAtR)
         {
-         if(sl <= op)
-            continue;
-         if(op - SymbolInfoDouble(_Symbol, SYMBOL_ASK) >= risk * InpSciBeAtR)
-           {
-            if(!g_trade.PositionModify(tk, NormalizeDouble(op, _Digits), tp))
-               Print("SMC: BE modify failed, retcode ", g_trade.ResultRetcode());
-           }
+         if(isBuy && op > sl)
+            MgmtModifySL(tk, op, tp, true);
+         if(!isBuy && op < sl)
+            MgmtModifySL(tk, op, tp, false);
+        }
+
+      if(InpMgmtTrail && R >= InpMgmtTrailStartR && g_atr > 0.0)
+        {
+         double cand = isBuy ? px - InpMgmtTrailATR * g_atr : px + InpMgmtTrailATR * g_atr;
+         if(isBuy && cand > sl)
+            MgmtModifySL(tk, cand, tp, true);
+         if(!isBuy && cand < sl)
+            MgmtModifySL(tk, cand, tp, false);
         }
      }
   }
@@ -3405,8 +3581,14 @@ void OnDeinit(const int reason)
    ObjectsDeleteAll(0, PFX_P);
    if(reason != REASON_CHARTCHANGE && reason != REASON_PARAMETERS && reason != REASON_RECOMPILE)
       ObjectsDeleteAll(0, PFX);
-   if(reason == REASON_REMOVE && !InpKeepTradeVisuals)
-      ObjectsDeleteAll(0, PFX_T);
+   if(reason == REASON_REMOVE)
+     {
+      RemovePending(InpMagic);
+      RemovePending(InpTLMagic);
+      RemovePending(InpSciMagic);
+      if(!InpKeepTradeVisuals)
+         ObjectsDeleteAll(0, PFX_T);
+     }
    ChartRedraw();
   }
 
@@ -3414,7 +3596,8 @@ void OnTick()
   {
    RiskGuards();
    SyncTrades();
-   ManageBE();
+   ManageOBSCI();
+   ManagePending();
    UpdateTradeVisuals();
 
    datetime bar = iTime(_Symbol, _Period, 0);
