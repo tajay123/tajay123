@@ -20,7 +20,7 @@
 //|  Educational tool. Test on a demo account first.                 |
 //+------------------------------------------------------------------+
 #property copyright "SMC Combined"
-#property version   "3.01"
+#property version   "3.02"
 #property description "BOS/CHOCH order blocks, trend line break/retest and HTF FVG > Sweep > iFVG > CISD in one EA."
 #property description "Three magic numbers, shared risk guards, full on-chart visuals."
 
@@ -375,6 +375,7 @@ datetime gUsedKeySell = 0, gUsedKeyBuy = 0;
 int      gTrend = 0;
 bool     gNewsBlock = false;
 int      gDay = -1;
+datetime gDayStart = 0;
 double   gDayBal = 0;
 bool     gDayHalt = false;
 double   gPeakEq = 0;
@@ -2638,10 +2639,6 @@ void CheckBreak(const MqlRates &r[], int total, double atr, int dir, const SLine
      }
    if(!brk)
       return;
-   if(dir < 0)
-      gUsedKeySell = L.t1;
-   else
-      gUsedKeyBuy = L.t1;
    MarkText("BRK", r[1].time, dir < 0 ? r[1].low : r[1].high, dir < 0 ? "break v" : "break ^",
             dir < 0 ? InpSellColor : InpBuyColor);
 
@@ -2653,6 +2650,8 @@ void CheckBreak(const MqlRates &r[], int total, double atr, int dir, const SLine
          double sl = (dir < 0) ? MathMax(v1, r[1].high) + slBuf : MathMin(v1, r[1].low) - slBuf;
          if(OpenFirst(dir, sl, L, atr, "break"))
            {
+            if(dir < 0) gUsedKeySell = L.t1;
+            else        gUsedKeyBuy = L.t1;
             DrawConfluence(r, total, dir, atr);
             return;
            }
@@ -2662,6 +2661,8 @@ void CheckBreak(const MqlRates &r[], int total, double atr, int dir, const SLine
      }
    if(InpTLEntryMode != TLE_BREAK)
      {
+      if(dir < 0) gUsedKeySell = L.t1;
+      else        gUsedKeyBuy = L.t1;
       gPend.on = true;
       gPend.dir = dir;
       gPend.line = L;
@@ -2803,6 +2804,48 @@ double DayStartBalance()
    return bal - sum;
   }
 
+// our closed P&L (incl. costs) since 'from': own magic + symbol only
+double OurClosedPnl(datetime from)
+  {
+   double sum = 0.0;
+   if(!HistorySelect(from, TimeCurrent() + 60))
+      return 0.0;
+   int tot = HistoryDealsTotal();
+   for(int i = 0; i < tot; i++)
+     {
+      ulong tk = HistoryDealGetTicket(i);
+      if(tk == 0)
+         continue;
+      if(!IsOurMagic(HistoryDealGetInteger(tk, DEAL_MAGIC)))
+         continue;
+      if(HistoryDealGetString(tk, DEAL_SYMBOL) != _Symbol)
+         continue;
+      sum += HistoryDealGetDouble(tk, DEAL_PROFIT)
+             + HistoryDealGetDouble(tk, DEAL_SWAP)
+             + HistoryDealGetDouble(tk, DEAL_COMMISSION)
+             + HistoryDealGetDouble(tk, DEAL_FEE);
+     }
+   return sum;
+  }
+
+// floating P&L of our open positions
+double OurOpenPnl()
+  {
+   double sum = 0.0;
+   for(int i = 0; i < PositionsTotal(); i++)
+     {
+      ulong tk = PositionGetTicket(i);
+      if(tk == 0)
+         continue;
+      if(PositionGetString(POSITION_SYMBOL) != _Symbol)
+         continue;
+      if(!IsOurMagic(PositionGetInteger(POSITION_MAGIC)))
+         continue;
+      sum += PositionGetDouble(POSITION_PROFIT) + PositionGetDouble(POSITION_SWAP);
+     }
+   return sum;
+  }
+
 void RiskGuards()
   {
    MqlDateTime dt;
@@ -2810,16 +2853,21 @@ void RiskGuards()
    double eq = AccountInfoDouble(ACCOUNT_EQUITY);
    if(dt.day_of_year != gDay)
      {
-      gDay     = dt.day_of_year;
-      gDayBal  = DayStartBalance();   // correct even if the EA starts mid-day
-      gDayHalt = false;
+      gDay      = dt.day_of_year;
+      gDayStart = (datetime)((long)TimeCurrent() - ((long)TimeCurrent() % 86400));
+      gDayBal   = DayStartBalance();   // correct even if the EA starts mid-day
+      gDayHalt  = false;
      }
-   if(InpDailyLossPct > 0 && !gDayHalt && gDayBal > 0 && eq <= gDayBal * (1.0 - InpDailyLossPct / 100.0))
+   if(InpDailyLossPct > 0 && !gDayHalt && gDayBal > 0)
      {
-      gDayHalt = true;
-      gPend.on = false;
-      gStatus  = "Daily loss limit hit";
-      Print("SMC: daily loss limit hit");
+      double dayPnl = OurClosedPnl(gDayStart) + OurOpenPnl();
+      if(dayPnl <= -gDayBal * InpDailyLossPct / 100.0)
+        {
+         gDayHalt = true;
+         gPend.on = false;
+         gStatus  = "Daily loss limit hit";
+         Print("SMC: daily loss limit hit");
+        }
      }
    if(eq > gPeakEq)
      {
